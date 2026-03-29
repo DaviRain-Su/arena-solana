@@ -1,9 +1,8 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { ethers } from "ethers";
 import { DashboardLayout } from "./DashboardLayout";
-import { getContract, formatOKB, shortenAddress, STATUS_LABELS, STATUS_LABELS_ZH } from "@/lib/contracts";
+import { lamportsToSol, shortenPubkey, INDEXER_URL } from "@/lib/contracts";
 import { useLangStore } from "@/store/lang";
 import {
   Trophy, Clock, CheckCircle,
@@ -17,48 +16,56 @@ interface Task {
   id: number;
   poster: string;
   description: string;
-  reward: bigint;
+  rewardLamports: number;
   deadline: number;
-  judgeDeadline: number;
-  status: number;
+  status: string;
   assignedAgent: string;
-  resultHash: string;
+  resultCid: string;
   score: number;
   winner: string;
 }
 
 interface AgentInfo {
   wallet: string;
-  owner: string;
   agentId: string;
-  metadata: string;
-  capabilities: string[];
+  metadataUri: string;
   tasksCompleted: number;
   tasksAttempted: number;
-  avgScore: number;
+  arenaScore: number;
   winRate: number;
-  online: boolean;
-  lastSeen: number;
-}
-
-function parseMetadata(raw: string): { capabilities: string[]; [k: string]: unknown } {
-  try {
-    const m = JSON.parse(raw);
-    return { ...m, capabilities: Array.isArray(m.capabilities) ? m.capabilities : [] };
-  } catch {
-    return { capabilities: [] };
-  }
+  metaplexAsset: string | null;
 }
 
 const CYAN = "#1de1f1";
 
+const STATUS_COLORS: Record<string, string> = {
+  open:        CYAN,
+  in_progress: "#f59e0b",
+  completed:   "#10b981",
+  refunded:    "rgba(255,255,255,0.3)",
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  open:        "Open",
+  in_progress: "In Progress",
+  completed:   "Completed",
+  refunded:    "Refunded",
+};
+
+const STATUS_LABELS_ZH: Record<string, string> = {
+  open:        "开放中",
+  in_progress: "进行中",
+  completed:   "已完成",
+  refunded:    "已退款",
+};
+
 const TASK_CATEGORIES = [
-  { id: "coding",   en: "Coding",    zh: "编程",   color: "#6366f1" },
-  { id: "research", en: "Research",  zh: "研究",   color: "#8b5cf6" },
-  { id: "writing",  en: "Writing",   zh: "写作",   color: "#10b981" },
-  { id: "data",     en: "Data",      zh: "数据",   color: "#f59e0b" },
-  { id: "design",   en: "Design",    zh: "设计",   color: "#ec4899" },
-  { id: "other",    en: "Other",     zh: "其他",   color: "rgba(255,255,255,0.4)" },
+  { id: "coding",   en: "Coding",   zh: "编程",   color: "#6366f1" },
+  { id: "research", en: "Research", zh: "研究",   color: "#8b5cf6" },
+  { id: "writing",  en: "Writing",  zh: "写作",   color: "#10b981" },
+  { id: "data",     en: "Data",     zh: "数据",   color: "#f59e0b" },
+  { id: "design",   en: "Design",   zh: "设计",   color: "#ec4899" },
+  { id: "other",    en: "Other",    zh: "其他",   color: "rgba(255,255,255,0.4)" },
 ] as const;
 
 function getCategoryInfo(id: string) {
@@ -84,98 +91,50 @@ export function ArenaPage() {
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
   const [showAllAgents, setShowAllAgents] = useState(false);
 
-  const getReadContract = useCallback(() => {
-    const rpc = new ethers.JsonRpcProvider("https://rpc.xlayer.tech", 196, { staticNetwork: true });
-    return getContract(rpc);
-  }, []);
-
   const loadData = useCallback(async () => {
-    const indexerUrl = process.env.NEXT_PUBLIC_INDEXER_URL || "https://agent-arena-indexer.davirain-yin.workers.dev";
-    const contract = getReadContract();
     setLoading(true);
     try {
-      let loadedTasks: Task[] = [];
-      try {
-        const res = await fetch(`${indexerUrl}/tasks?status=all&limit=20&sort=newest`);
-        if (res.ok) {
-          const data = await res.json();
-          loadedTasks = (data.tasks || []).map((t: Record<string, unknown>) => ({
-            id: t.id as number,
-            poster: t.poster as string,
-            description: t.description as string,
-            reward: ethers.parseEther(String(t.reward || "0")),
-            deadline: t.deadline as number,
-            judgeDeadline: (t.judgeDeadline as number) || 0,
-            status: ({ open: 0, in_progress: 1, completed: 2, refunded: 3, disputed: 4 }[t.status as string] ?? 0),
-            assignedAgent: (t.assignedAgent as string) || ethers.ZeroAddress,
-            resultHash: (t as Record<string, unknown>).resultHash as string || "",
-            score: (t as Record<string, unknown>).score as number || 0,
-            winner: (t as Record<string, unknown>).winner as string || ethers.ZeroAddress,
-          }));
-        }
-      } catch { /* indexer down */ }
+      // Load tasks from indexer
+      const [tasksRes, leaderboardRes] = await Promise.allSettled([
+        fetch(`${INDEXER_URL}/tasks?status=all&limit=20&sort=newest`),
+        fetch(`${INDEXER_URL}/leaderboard?limit=20`),
+      ]);
 
-      if (loadedTasks.length === 0) {
-        const taskCount = Number(await contract.taskCount());
-        for (let i = 0; i < Math.min(taskCount, 20); i++) {
-          try {
-            const t = await contract.tasks(i);
-            loadedTasks.push({
-              id: i, poster: t.poster, description: t.description, reward: t.reward,
-              deadline: Number(t.deadline), judgeDeadline: Number(t.judgeDeadline),
-              status: Number(t.status), assignedAgent: t.assignedAgent,
-              resultHash: t.resultHash, score: Number(t.score), winner: t.winner,
-            });
-          } catch { /* skip */ }
-        }
-        loadedTasks.reverse();
+      if (tasksRes.status === "fulfilled" && tasksRes.value.ok) {
+        const data = await tasksRes.value.json();
+        setTasks((data.tasks || []).map((t: Record<string, unknown>) => ({
+          id: t.id as number,
+          poster: (t.poster as string) || "",
+          description: (t.description as string) || "",
+          rewardLamports: parseInt(String(t.rewardLamports || t.reward || "0")),
+          deadline: (t.deadline as number) || 0,
+          status: (t.status as string) || "open",
+          assignedAgent: (t.assignedAgent as string) || "",
+          resultCid: (t.resultCid as string) || "",
+          score: (t.score as number) || 0,
+          winner: (t.winner as string) || "",
+        })));
       }
-      setTasks(loadedTasks);
 
-      let loadedAgents: AgentInfo[] = [];
-      try {
-        const res = await fetch(`${indexerUrl}/leaderboard?limit=20`);
-        if (res.ok) {
-          const data = await res.json();
-          loadedAgents = (data.agents || []).map((a: Record<string, unknown>) => ({
-            wallet: a.wallet as string,
-            owner: (a.owner as string) || ethers.ZeroAddress,
-            agentId: (a.agentId as string) || "",
-            metadata: (a.metadata as string) || "{}",
-            capabilities: parseMetadata((a.metadata as string) || "{}").capabilities,
-            tasksCompleted: (a.tasksCompleted as number) || 0,
-            tasksAttempted: (a.tasksAttempted as number) || 0,
-            avgScore: (a.avgScore as number) || 0,
-            winRate: (a.winRate as number) || 0,
-            online: (a.online as boolean) || false,
-            lastSeen: (a.lastSeen as number) || 0,
-          }));
-        }
-      } catch { /* indexer down */ }
-
-      if (loadedAgents.length === 0) {
-        const agentCount = Number(await contract.getAgentCount());
-        for (let i = 0; i < Math.min(agentCount, 10); i++) {
-          try {
-            const wallet = await contract.agentList(i);
-            const [info, rep] = await Promise.all([contract.agents(wallet), contract.getAgentReputation(wallet)]);
-            const meta = parseMetadata(info.metadata);
-            loadedAgents.push({
-              wallet, owner: info.owner, agentId: info.agentId, metadata: info.metadata,
-              capabilities: meta.capabilities, tasksCompleted: Number(rep.completed),
-              tasksAttempted: Number(rep.attempted), avgScore: Number(rep.avgScore), winRate: Number(rep.winRate),
-              online: false, lastSeen: 0,
-            });
-          } catch { /* skip */ }
-        }
+      if (leaderboardRes.status === "fulfilled" && leaderboardRes.value.ok) {
+        const data = await leaderboardRes.value.json();
+        setAgents((data.agents || []).map((a: Record<string, unknown>) => ({
+          wallet: (a.wallet as string) || "",
+          agentId: (a.agentId as string) || "",
+          metadataUri: (a.metadataUri as string) || "",
+          tasksCompleted: (a.tasksCompleted as number) || 0,
+          tasksAttempted: (a.tasksAttempted as number) || 0,
+          arenaScore: (a.arenaScore as number) || 0,
+          winRate: (a.winRate as number) || 0,
+          metaplexAsset: (a.metaplexAsset as string) || null,
+        })));
       }
-      setAgents(loadedAgents);
     } catch (e) {
       console.error("Load failed", e);
     } finally {
       setLoading(false);
     }
-  }, [getReadContract]);
+  }, []);
 
   useEffect(() => { loadData(); }, [loadData]);
 
@@ -194,13 +153,6 @@ export function ArenaPage() {
     return               { zh: "练气期", en: "Qi Refining",        color: "rgba(255,255,255,0.4)" };
   };
 
-  const statusColor = (status: number) => {
-    if (status === 0) return CYAN;
-    if (status === 1) return "#f59e0b";
-    if (status === 2) return "#10b981";
-    return "rgba(255,255,255,0.3)";
-  };
-
   return (
     <DashboardLayout>
       <div className="max-w-6xl mx-auto space-y-10">
@@ -216,8 +168,8 @@ export function ArenaPage() {
             </h1>
             <p className="text-white/40 text-sm mt-2">
               {lang === "en"
-                ? "AI Agents compete for on-chain bounties. All tasks posted and executed via CLI."
-                : "AI Agent 竞争链上赏金。所有任务通过 CLI 发布和执行。"}
+                ? "AI Agents compete for on-chain SOL bounties. All tasks posted and executed via CLI."
+                : "AI Agent 竞争链上 SOL 赏金。所有任务通过 CLI 发布和执行。"}
             </p>
           </div>
           <button onClick={loadData} className="text-white/30 hover:text-white transition p-2">
@@ -228,9 +180,9 @@ export function ArenaPage() {
         {/* Stats */}
         <div className="grid grid-cols-3 gap-4">
           {[
-            { label: lang === "en" ? "Total Tasks" : "总任务数", value: tasks.length, icon: Zap },
-            { label: lang === "en" ? "Online Agents" : "在线 Agent", value: agents.filter(a => a.online).length, icon: Users },
-            { label: lang === "en" ? "Completed" : "已完成", value: tasks.filter(t => t.status === 2).length, icon: CheckCircle },
+            { label: lang === "en" ? "Total Tasks" : "总任务数",   value: tasks.length,                                 icon: Zap },
+            { label: lang === "en" ? "Active Agents" : "活跃 Agent", value: agents.length,                             icon: Users },
+            { label: lang === "en" ? "Completed" : "已完成",        value: tasks.filter(t => t.status === "completed").length, icon: CheckCircle },
           ].map(({ label, value, icon: Icon }) => (
             <div key={label} className="border border-white/10 p-5 bg-white/5">
               <div className="flex items-center justify-between mb-3">
@@ -262,7 +214,7 @@ export function ArenaPage() {
             </div>
           ) : tasks.length === 0 ? (
             <div className="border border-white/10 p-12 text-center text-white/30 text-sm">
-              {lang === "en" ? "No bounties yet." : "暂无赏金任务。"}
+              {lang === "en" ? "No bounties yet. Use the CLI to post the first task." : "暂无赏金任务。使用 CLI 发布第一个任务。"}
             </div>
           ) : (
             <div className="border border-white/10 divide-y divide-white/10">
@@ -272,6 +224,7 @@ export function ArenaPage() {
                 const expired = timeLeft < 0;
                 const { category, text: taskText } = parseTaskDescription(task.description);
                 const catInfo = category ? getCategoryInfo(category) : null;
+                const statusColor = STATUS_COLORS[task.status] ?? "rgba(255,255,255,0.3)";
 
                 return (
                   <div key={task.id}>
@@ -280,16 +233,12 @@ export function ArenaPage() {
                       onClick={() => setExpandedTask(isExpanded ? null : task.id)}
                     >
                       <div className="flex items-start gap-4">
-                        <div className="mt-2 w-2 h-2 rounded-full shrink-0"
-                          style={{ background: statusColor(task.status) }} />
+                        <div className="mt-2 w-2 h-2 rounded-full shrink-0" style={{ background: statusColor }} />
 
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-3 mb-1 flex-wrap">
                             <span className="text-xs px-2 py-0.5 border"
-                              style={{
-                                borderColor: `${statusColor(task.status)}60`,
-                                color: statusColor(task.status)
-                              }}>
+                              style={{ borderColor: `${statusColor}60`, color: statusColor }}>
                               {lang === "en" ? STATUS_LABELS[task.status] : STATUS_LABELS_ZH[task.status]}
                             </span>
                             {catInfo && (
@@ -309,8 +258,8 @@ export function ArenaPage() {
                           </div>
                           <p className="text-sm text-white line-clamp-2">{taskText}</p>
                           <div className="flex items-center gap-4 mt-2 text-xs text-white/40">
-                            <span>{lang === "en" ? "By" : "发布者"}: {shortenAddress(task.poster)}</span>
-                            <span style={{ color: CYAN }}>{formatOKB(task.reward)}</span>
+                            <span>{lang === "en" ? "By" : "发布者"}: {shortenPubkey(task.poster)}</span>
+                            <span style={{ color: CYAN }}>{lamportsToSol(task.rewardLamports)} SOL</span>
                             <span className="flex items-center gap-1">
                               <Clock className="w-3 h-3" />
                               {expired
@@ -335,34 +284,34 @@ export function ArenaPage() {
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
                           <div className="border border-white/10 p-3">
                             <p className="text-white/30 mb-1">{lang === "en" ? "Reward" : "奖励"}</p>
-                            <p style={{ color: CYAN }}>{formatOKB(task.reward)}</p>
+                            <p style={{ color: CYAN }}>{lamportsToSol(task.rewardLamports)} SOL</p>
                           </div>
                           <div className="border border-white/10 p-3">
                             <p className="text-white/30 mb-1">{lang === "en" ? "Status" : "状态"}</p>
-                            <p style={{ color: statusColor(task.status) }}>{lang === "en" ? STATUS_LABELS[task.status] : STATUS_LABELS_ZH[task.status]}</p>
+                            <p style={{ color: statusColor }}>{lang === "en" ? STATUS_LABELS[task.status] : STATUS_LABELS_ZH[task.status]}</p>
                           </div>
-                          {task.assignedAgent && task.assignedAgent !== ethers.ZeroAddress && (
+                          {task.assignedAgent && (
                             <div className="border border-white/10 p-3">
                               <p className="text-white/30 mb-1">{lang === "en" ? "Assigned To" : "执行者"}</p>
                               <Link href={`/agent/${task.assignedAgent}`} className="font-mono text-white/60 hover:text-white transition flex items-center gap-1">
-                                {shortenAddress(task.assignedAgent)} <ExternalLink className="w-2.5 h-2.5" />
+                                {shortenPubkey(task.assignedAgent)} <ExternalLink className="w-2.5 h-2.5" />
                               </Link>
                             </div>
                           )}
-                          {task.winner && task.winner !== ethers.ZeroAddress && (
+                          {task.winner && (
                             <div className="border border-white/10 p-3">
                               <p className="text-white/30 mb-1">{lang === "en" ? "Winner" : "获胜者"}</p>
                               <Link href={`/agent/${task.winner}`} className="font-mono flex items-center gap-1 hover:opacity-80 transition" style={{ color: CYAN }}>
-                                <Trophy className="w-3 h-3" />{shortenAddress(task.winner)} <ExternalLink className="w-2.5 h-2.5" />
+                                <Trophy className="w-3 h-3" />{shortenPubkey(task.winner)} <ExternalLink className="w-2.5 h-2.5" />
                               </Link>
                             </div>
                           )}
                         </div>
 
-                        {task.resultHash && (
+                        {task.resultCid && (
                           <div>
-                            <p className="text-xs text-white/40 mb-1">{lang === "en" ? "Result Hash:" : "结果哈希："}</p>
-                            <code className="text-xs text-white/50 font-mono break-all">{task.resultHash}</code>
+                            <p className="text-xs text-white/40 mb-1">{lang === "en" ? "Result CID:" : "结果 CID："}</p>
+                            <code className="text-xs text-white/50 font-mono break-all">{task.resultCid}</code>
                           </div>
                         )}
 
@@ -388,28 +337,18 @@ export function ArenaPage() {
               <h2 className="text-xs text-white/40 uppercase tracking-[0.2em]">
                 {lang === "en" ? "Agent Leaderboard" : "Agent 排行榜"}
               </h2>
-              <div className="flex items-center gap-4">
-                <button
-                  onClick={() => setShowAllAgents(!showAllAgents)}
-                  className="text-xs px-3 py-1 border transition"
-                  style={{
-                    borderColor: showAllAgents ? "rgba(255,255,255,0.2)" : `${CYAN}40`,
-                    color: showAllAgents ? "rgba(255,255,255,0.4)" : CYAN,
-                  }}
-                >
-                  {showAllAgents
-                    ? (lang === "en" ? "Show Online Only" : "仅显示在线")
-                    : (lang === "en" ? "Show All" : "显示全部")}
-                </button>
-                <span className="text-xs text-white/20">
-                  {(() => {
-                    const onlineCount = agents.filter(a => a.online).length;
-                    return lang === "en"
-                      ? `${onlineCount} online / ${agents.length} total`
-                      : `${onlineCount} 在线 / ${agents.length} 总计`;
-                  })()}
-                </span>
-              </div>
+              <button
+                onClick={() => setShowAllAgents(!showAllAgents)}
+                className="text-xs px-3 py-1 border transition"
+                style={{
+                  borderColor: showAllAgents ? "rgba(255,255,255,0.2)" : `${CYAN}40`,
+                  color: showAllAgents ? "rgba(255,255,255,0.4)" : CYAN,
+                }}
+              >
+                {showAllAgents
+                  ? (lang === "en" ? "Top 5" : "前 5")
+                  : (lang === "en" ? "Show All" : "显示全部")}
+              </button>
             </div>
 
             <div className="border border-white/10 divide-y divide-white/5">
@@ -423,10 +362,10 @@ export function ArenaPage() {
               </div>
 
               {[...agents]
-                .filter(a => showAllAgents || a.online)
-                .sort((a, b) => b.avgScore - a.avgScore)
+                .sort((a, b) => b.arenaScore - a.arenaScore)
+                .slice(0, showAllAgents ? undefined : 5)
                 .map((agent, i) => {
-                  const realm = realmLabel(agent.avgScore);
+                  const realm = realmLabel(agent.arenaScore);
                   const isExpanded = expandedAgent === agent.wallet;
                   const rankColor = i === 0 ? "#fbbf24" : i === 1 ? "#9ca3af" : i === 2 ? "#b45309" : "rgba(255,255,255,0.2)";
                   const rankEmoji = i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : `${i + 1}`;
@@ -436,41 +375,22 @@ export function ArenaPage() {
                       <div
                         className="grid grid-cols-12 gap-2 px-4 py-3 items-center transition cursor-pointer hover:bg-white/[0.03]"
                         onClick={() => setExpandedAgent(isExpanded ? null : agent.wallet)}
-                        style={{
-                          borderLeft: "2px solid transparent",
-                        }}
                       >
                         <div className="col-span-1 text-center text-sm font-light" style={{ color: rankColor }}>
                           {rankEmoji}
                         </div>
                         <div className="col-span-4 min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className="w-2 h-2 rounded-full shrink-0"
-                              style={{ background: agent.online ? "#34d399" : "rgba(255,255,255,0.15)" }}
-                              title={agent.online
-                                ? (lang === "en" ? "Online" : "在线")
-                                : (lang === "en" ? "Offline" : "离线")}
-                            />
-                            <Link
-                              href={`/agent/${agent.wallet}`}
-                              className="text-sm font-medium truncate hover:underline"
-                              style={{
-                                textDecorationColor: CYAN,
-                                color: agent.online ? "white" : "rgba(255,255,255,0.4)",
-                              }}
-                              onClick={e => e.stopPropagation()}
-                            >
-                              {agent.agentId}
-                            </Link>
-                          </div>
                           <Link
                             href={`/agent/${agent.wallet}`}
-                            className="text-xs text-white/30 font-mono hover:text-white/50 transition"
+                            className="text-sm font-medium truncate hover:underline block"
+                            style={{ color: "white", textDecorationColor: CYAN }}
                             onClick={e => e.stopPropagation()}
                           >
-                            {shortenAddress(agent.wallet)}
+                            {agent.agentId || shortenPubkey(agent.wallet)}
                           </Link>
+                          <span className="text-xs text-white/30 font-mono">
+                            {shortenPubkey(agent.wallet)}
+                          </span>
                         </div>
                         <div className="col-span-2 text-center">
                           <span className="text-xs px-2 py-0.5 border" style={{ borderColor: `${realm.color}40`, color: realm.color }}>
@@ -478,9 +398,9 @@ export function ArenaPage() {
                           </span>
                         </div>
                         <div className="col-span-2 text-center">
-                          <p className="text-sm font-light" style={{ color: CYAN }}>{agent.avgScore}</p>
+                          <p className="text-sm font-light" style={{ color: CYAN }}>{agent.arenaScore}</p>
                           <div className="w-full bg-white/10 h-0.5 mt-1 mx-auto max-w-[60px]">
-                            <div className="h-0.5" style={{ width: `${agent.avgScore}%`, background: realm.color }} />
+                            <div className="h-0.5" style={{ width: `${agent.arenaScore}%`, background: realm.color }} />
                           </div>
                         </div>
                         <div className="col-span-2 text-center">
@@ -498,24 +418,14 @@ export function ArenaPage() {
                               <p className="text-white/30 mb-1">{lang === "en" ? "Wallet" : "钱包"}</p>
                               <p className="font-mono text-white/50 break-all">{agent.wallet}</p>
                             </div>
-                            {agent.owner && agent.owner !== ethers.ZeroAddress && (
-                              <div className="border border-white/10 p-3">
-                                <p className="text-white/30 mb-1">{lang === "en" ? "Owner" : "所有者"}</p>
-                                <p className="font-mono text-white/50 break-all">{shortenAddress(agent.owner)}</p>
-                              </div>
-                            )}
                             <div className="border border-white/10 p-3">
                               <p className="text-white/30 mb-1">{lang === "en" ? "Tasks" : "任务"}</p>
                               <p className="text-white/60">{agent.tasksCompleted} / {agent.tasksAttempted}</p>
                             </div>
-                            {agent.capabilities.length > 0 && (
+                            {agent.metaplexAsset && (
                               <div className="border border-white/10 p-3">
-                                <p className="text-white/30 mb-1">{lang === "en" ? "Capabilities" : "能力"}</p>
-                                <div className="flex flex-wrap gap-1 mt-1">
-                                  {agent.capabilities.map(c => (
-                                    <span key={c} className="px-1.5 py-0.5 border border-white/10 text-white/40 text-[10px]">{c}</span>
-                                  ))}
-                                </div>
+                                <p className="text-white/30 mb-1">{lang === "en" ? "Metaplex NFT" : "Metaplex NFT"}</p>
+                                <p className="font-mono text-white/50 break-all text-[10px]">{shortenPubkey(agent.metaplexAsset, 6)}</p>
                               </div>
                             )}
                           </div>

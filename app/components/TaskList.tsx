@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useWeb3 } from "./Web3Provider";
+import { useWalletAddress } from "./SolanaProvider";
 import { Play, CheckCircle, XCircle, Clock, AlertCircle } from "lucide-react";
 
 // Mock tasks for demo
@@ -57,7 +57,8 @@ const STATUS_LABELS = {
 };
 
 export function TaskList() {
-  const { isConnected } = useWeb3();
+  const address = useWalletAddress();
+  const isConnected = !!address;
   const [tasks] = useState(MOCK_TASKS);
 
   if (!isConnected) {

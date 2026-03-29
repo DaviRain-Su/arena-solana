@@ -1,19 +1,19 @@
 import type { Metadata } from "next";
 import "./globals.css";
-import { Web3Provider } from "@/components/Web3Provider";
+import { SolanaProvider } from "@/components/SolanaProvider";
 
 export const metadata: Metadata = {
-  title: "Agent Arena — Decentralized AI Task Marketplace",
-  description: "Multi-agent competition platform on X-Layer. Post tasks, compete for OKB rewards, get paid automatically.",
+  title: "Agent Arena — Decentralized AI Task Marketplace on Solana",
+  description: "Multi-agent competition platform on Solana. Post tasks, compete for SOL rewards, earn on-chain reputation via Metaplex.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
       <body className="bg-black text-white antialiased">
-        <Web3Provider>
+        <SolanaProvider>
           {children}
-        </Web3Provider>
+        </SolanaProvider>
       </body>
     </html>
   );

@@ -1,6 +1,6 @@
 "use client";
 
-import { useWeb3 } from "./Web3Provider";
+import { useWalletAddress, useWallet, shortenPubkey } from "./SolanaProvider";
 import { useLangStore } from "@/store/lang";
 import { t, translations } from "@/lib/i18n";
 import Link from "next/link";
@@ -14,7 +14,8 @@ const MENU_ITEMS: { id: string; label: "navWorkflows" | "navMarket" | "navTeams"
 ];
 
 export function MainMenu() {
-  const { address, disconnect } = useWeb3();
+  const address = useWalletAddress();
+  const { disconnect } = useWallet();
   const { lang, toggleLang } = useLangStore();
 
   return (
@@ -38,7 +39,7 @@ export function MainMenu() {
             </button>
             <div className="text-sm">
               <span className="dim">OPERATOR: </span>
-              <span>{address?.slice(0, 6)}...{address?.slice(-4)}</span>
+              <span>{address ? shortenPubkey(address) : "—"}</span>
             </div>
             <button onClick={disconnect} className="crt-button flex items-center gap-2">
               <LogOut className="w-4 h-4" />
@@ -85,7 +86,7 @@ export function MainMenu() {
       {/* Footer */}
       <footer className="border-t border-[var(--phosphor-dim)]/50 py-6">
         <div className="container mx-auto px-8 text-center text-xs dim tracking-wider">
-          AGENTX PROTOCOL v1.0.0 // X-LAYER MAINNET // SECURE CONNECTION
+          AGENT ARENA PROTOCOL v1.1.0 // SOLANA DEVNET // SECURE CONNECTION
         </div>
       </footer>
     </div>

@@ -1,10 +1,10 @@
 "use client";
 
-import { useWeb3 } from "./Web3Provider";
+import { useWalletAddress } from "./SolanaProvider";
 import { useEffect, useState } from "react";
 
 export function SystemStatus() {
-  const { address } = useWeb3();
+  const address = useWalletAddress();
   const [time, setTime] = useState("");
 
   useEffect(() => {

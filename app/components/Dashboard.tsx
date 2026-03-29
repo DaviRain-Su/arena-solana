@@ -7,7 +7,7 @@ import { AgentMarket } from "./AgentMarket";
 import { TeamBuilder } from "./TeamBuilder";
 import { SystemStatus } from "./SystemStatus";
 import { EventLog } from "./EventLog";
-import { useWeb3 } from "./Web3Provider";
+import { useWalletAddress, useWallet } from "./SolanaProvider";
 
 const NAV_ITEMS = [
   { id: "workflows", label: "WORKFLOWS", desc: "Build & Deploy" },
@@ -18,7 +18,8 @@ const NAV_ITEMS = [
 
 export function Dashboard() {
   const [activeTab, setActiveTab] = useState("workflows");
-  const { address, disconnect } = useWeb3();
+  const address = useWalletAddress();
+  const { disconnect } = useWallet();
 
   const renderContent = () => {
     switch (activeTab) {

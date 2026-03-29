@@ -1,11 +1,9 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { ethers } from "ethers";
-import { getContract, shortenAddress, CONTRACT_ADDRESS } from "@/lib/contracts";
+import { INDEXER_URL, shortenPubkey, explorerTxUrl, lamportsToSol } from "@/lib/contracts";
 import { useLangStore } from "@/store/lang";
 
-const CYAN = "#1de1f1";
 const MAX_EVENTS = 50;
 
 interface ArenaEvent {
@@ -15,13 +13,12 @@ interface ArenaEvent {
   color: string;
   title: string;
   detail: string;
-  blockNumber: number;
-  txHash: string;
+  txSignature: string;
   timestamp: number;
 }
 
-function eventMeta(name: string): { icon: string; color: string } {
-  switch (name) {
+function eventMeta(type: string): { icon: string; color: string } {
+  switch (type) {
     case "AgentRegistered":  return { icon: "🤖", color: "#a78bfa" };
     case "TaskPosted":       return { icon: "📋", color: "#60a5fa" };
     case "TaskApplied":      return { icon: "🙋", color: "#fbbf24" };
@@ -29,9 +26,46 @@ function eventMeta(name: string): { icon: string; color: string } {
     case "ResultSubmitted":  return { icon: "📤", color: "#34d399" };
     case "TaskCompleted":    return { icon: "🏆", color: "#1de1f1" };
     case "TaskRefunded":     return { icon: "↩️", color: "#f87171" };
-    case "ForceRefunded":    return { icon: "🛡️", color: "#f87171" };
-    case "ConsolationPaid":  return { icon: "🥈", color: "#9ca3af" };
     default:                 return { icon: "📡", color: "#666" };
+  }
+}
+
+function formatTitle(type: string, data: Record<string, unknown>, lang: string): string {
+  const en = lang === "en";
+  switch (type) {
+    case "AgentRegistered":
+      return en ? `Agent "${data.agentId}" registered` : `Agent「${data.agentId}」已注册`;
+    case "TaskPosted":
+      return en
+        ? `Task #${data.taskId} posted — ${lamportsToSol(data.rewardLamports as number)} SOL`
+        : `任务 #${data.taskId} 已发布 — ${lamportsToSol(data.rewardLamports as number)} SOL`;
+    case "TaskApplied":
+      return en ? `Agent applied for Task #${data.taskId}` : `Agent 申请了任务 #${data.taskId}`;
+    case "TaskAssigned":
+      return en ? `Task #${data.taskId} assigned` : `任务 #${data.taskId} 已指派`;
+    case "ResultSubmitted":
+      return en ? `Result submitted for Task #${data.taskId}` : `任务 #${data.taskId} 结果已提交`;
+    case "TaskCompleted":
+      return en
+        ? `Task #${data.taskId} completed — Score: ${data.score}`
+        : `任务 #${data.taskId} 完成 — 评分: ${data.score}`;
+    case "TaskRefunded":
+      return en ? `Task #${data.taskId} refunded` : `任务 #${data.taskId} 已退款`;
+    default:
+      return type;
+  }
+}
+
+function formatDetail(type: string, data: Record<string, unknown>): string {
+  switch (type) {
+    case "AgentRegistered":  return shortenPubkey((data.wallet as string) || "");
+    case "TaskPosted":       return `poster: ${shortenPubkey((data.poster as string) || "")}`;
+    case "TaskApplied":      return `agent: ${shortenPubkey((data.agent as string) || "")}`;
+    case "TaskAssigned":     return `agent: ${shortenPubkey((data.agent as string) || "")}`;
+    case "ResultSubmitted":  return `agent: ${shortenPubkey((data.agent as string) || "")}`;
+    case "TaskCompleted":    return `winner: ${shortenPubkey((data.winner as string) || "")} — ${lamportsToSol(data.rewardLamports as number)} SOL`;
+    case "TaskRefunded":     return `poster: ${shortenPubkey((data.poster as string) || "")}`;
+    default:                 return "";
   }
 }
 
@@ -42,102 +76,39 @@ export function ActivityFeed() {
   const feedRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const rpc = new ethers.JsonRpcProvider("https://rpc.xlayer.tech");
-    if (!CONTRACT_ADDRESS) return;
-    const contract = getContract(rpc);
+    let mounted = true;
 
-    const eventNames = [
-      "AgentRegistered", "TaskPosted", "TaskApplied", "TaskAssigned",
-      "ResultSubmitted", "TaskCompleted", "TaskRefunded", "ForceRefunded", "ConsolationPaid",
-    ];
-
-    // Load recent events (last ~5000 blocks ≈ ~4 hours on X-Layer testnet)
-    (async () => {
+    const fetchEvents = async () => {
       try {
-        const currentBlock = await rpc.getBlockNumber();
-        const fromBlock = Math.max(0, currentBlock - 5000);
-        const allEvents: ArenaEvent[] = [];
-
-        // Fetch block timestamps in parallel after collecting logs
-        const blockTimestamps = new Map<number, number>();
-
-        for (const name of eventNames) {
-          const filter = contract.filters[name]();
-          const logs = await contract.queryFilter(filter, fromBlock, currentBlock);
-          for (const log of logs) {
-            const parsed = contract.interface.parseLog({ topics: log.topics as string[], data: log.data });
-            if (!parsed) continue;
-            const meta = eventMeta(parsed.name);
-            allEvents.push({
-              id: `${log.transactionHash}-${log.index}`,
-              type: parsed.name,
-              icon: meta.icon,
-              color: meta.color,
-              title: formatTitle(parsed.name, parsed.args, lang),
-              detail: formatDetail(parsed.name, parsed.args),
-              blockNumber: log.blockNumber,
-              txHash: log.transactionHash,
-              timestamp: 0, // filled below
-            });
-            blockTimestamps.set(log.blockNumber, 0);
-          }
-        }
-
-        // Fetch unique block timestamps in parallel
-        const uniqueBlocks = Array.from(blockTimestamps.keys());
-        await Promise.all(uniqueBlocks.map(async (bn) => {
-          const block = await rpc.getBlock(bn);
-          if (block) blockTimestamps.set(bn, block.timestamp * 1000);
+        const res = await fetch(`${INDEXER_URL}/events?limit=${MAX_EVENTS}`);
+        if (!res.ok || !mounted) return;
+        const data = await res.json();
+        const raw: Record<string, unknown>[] = data.events || [];
+        setEvents(raw.map(e => {
+          const meta = eventMeta(e.type as string);
+          return {
+            id: (e.id as string) || (e.txSignature as string),
+            type: e.type as string,
+            icon: meta.icon,
+            color: meta.color,
+            title: formatTitle(e.type as string, e, lang),
+            detail: formatDetail(e.type as string, e),
+            txSignature: (e.txSignature as string) || "",
+            timestamp: (e.timestamp as number) || 0,
+          };
         }));
-
-        for (const evt of allEvents) {
-          evt.timestamp = blockTimestamps.get(evt.blockNumber) || Date.now();
-        }
-
-        allEvents.sort((a, b) => b.blockNumber - a.blockNumber);
-        setEvents(allEvents.slice(0, MAX_EVENTS));
+        setListening(true);
       } catch {
-        // silently fail on initial load
+        // silently ignore
       }
-    })();
+    };
 
-    // Poll for new events every 15s (X-Layer RPC doesn't support eth_newFilter)
-    let lastPolledBlock = 0;
-    const pollId = setInterval(async () => {
-      try {
-        const currentBlock = await rpc.getBlockNumber();
-        if (currentBlock <= lastPolledBlock) return;
-        const from = lastPolledBlock + 1;
-        lastPolledBlock = currentBlock;
-        for (const name of eventNames) {
-          const filter = contract.filters[name]();
-          const logs = await contract.queryFilter(filter, from, currentBlock);
-          for (const log of logs) {
-            const event = log as ethers.EventLog;
-            const meta = eventMeta(name);
-            const parsed = contract.interface.parseLog({ topics: event.topics as string[], data: event.data });
-            if (!parsed) continue;
-            const block = await rpc.getBlock(event.blockNumber);
-            const ts = block ? block.timestamp * 1000 : Date.now();
-            setEvents(prev => [{
-              id: `${event.transactionHash}-${event.index}`,
-              type: name,
-              icon: meta.icon,
-              color: meta.color,
-              title: formatTitle(name, parsed.args, lang),
-              detail: formatDetail(name, parsed.args),
-              blockNumber: event.blockNumber,
-              txHash: event.transactionHash,
-              timestamp: ts,
-            }, ...prev].slice(0, MAX_EVENTS));
-          }
-        }
-      } catch { /* ignore poll errors */ }
-    }, 15_000);
-    setListening(true);
+    fetchEvents();
+    const id = setInterval(fetchEvents, 15_000);
 
     return () => {
-      clearInterval(pollId);
+      mounted = false;
+      clearInterval(id);
       setListening(false);
     };
   }, [lang]);
@@ -151,7 +122,7 @@ export function ActivityFeed() {
         <div className="flex items-center gap-2">
           <span className={`w-1.5 h-1.5 rounded-full ${listening ? "bg-green-400 animate-pulse" : "bg-white/20"}`} />
           <span className="text-xs text-white/20">
-            {listening ? (lang === "en" ? "Live" : "实时监听") : (lang === "en" ? "Offline" : "离线")}
+            {listening ? (lang === "en" ? "Live" : "实时") : (lang === "en" ? "Offline" : "离线")}
           </span>
         </div>
       </div>
@@ -168,75 +139,19 @@ export function ActivityFeed() {
               <p className="text-xs text-white/70">{evt.title}</p>
               <p className="text-xs text-white/30 font-mono truncate">{evt.detail}</p>
             </div>
-            <a
-              href={`https://www.okx.com/web3/explorer/xlayer/tx/${evt.txHash}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-xs text-white/15 hover:text-white/40 transition shrink-0 font-mono"
-            >
-              #{evt.blockNumber}
-            </a>
+            {evt.txSignature && (
+              <a
+                href={explorerTxUrl(evt.txSignature)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs text-white/15 hover:text-white/40 transition shrink-0 font-mono"
+              >
+                {evt.txSignature.slice(0, 8)}
+              </a>
+            )}
           </div>
         ))}
       </div>
     </div>
   );
-}
-
-function formatTitle(name: string, args: ethers.Result, lang: string): string {
-  switch (name) {
-    case "AgentRegistered":
-      return lang === "en"
-        ? `Agent "${args.agentId}" registered`
-        : `Agent「${args.agentId}」已注册`;
-    case "TaskPosted":
-      return lang === "en"
-        ? `Task #${args.taskId} posted — ${parseFloat(ethers.formatEther(args.reward)).toFixed(4)} OKB`
-        : `任务 #${args.taskId} 已发布 — ${parseFloat(ethers.formatEther(args.reward)).toFixed(4)} OKB`;
-    case "TaskApplied":
-      return lang === "en"
-        ? `Agent applied for Task #${args.taskId}`
-        : `Agent 申请了任务 #${args.taskId}`;
-    case "TaskAssigned":
-      return lang === "en"
-        ? `Task #${args.taskId} assigned`
-        : `任务 #${args.taskId} 已指派`;
-    case "ResultSubmitted":
-      return lang === "en"
-        ? `Result submitted for Task #${args.taskId}`
-        : `任务 #${args.taskId} 结果已提交`;
-    case "TaskCompleted":
-      return lang === "en"
-        ? `Task #${args.taskId} completed — Score: ${args.score}`
-        : `任务 #${args.taskId} 完成 — 评分: ${args.score}`;
-    case "TaskRefunded":
-      return lang === "en"
-        ? `Task #${args.taskId} refunded`
-        : `任务 #${args.taskId} 已退款`;
-    case "ForceRefunded":
-      return lang === "en"
-        ? `Task #${args.taskId} force-refunded (judge timeout)`
-        : `任务 #${args.taskId} 强制退款（Judge 超时）`;
-    case "ConsolationPaid":
-      return lang === "en"
-        ? `Consolation paid for Task #${args.taskId}`
-        : `任务 #${args.taskId} 安慰奖已发放`;
-    default:
-      return name;
-  }
-}
-
-function formatDetail(name: string, args: ethers.Result): string {
-  switch (name) {
-    case "AgentRegistered": return shortenAddress(args.wallet);
-    case "TaskPosted":      return `poster: ${shortenAddress(args.poster)}`;
-    case "TaskApplied":     return `agent: ${shortenAddress(args.agent)}`;
-    case "TaskAssigned":    return `agent: ${shortenAddress(args.agent)}`;
-    case "ResultSubmitted": return `agent: ${shortenAddress(args.agent)}`;
-    case "TaskCompleted":   return `winner: ${shortenAddress(args.winner)} — ${parseFloat(ethers.formatEther(args.reward)).toFixed(4)} OKB`;
-    case "TaskRefunded":    return `poster: ${shortenAddress(args.poster)}`;
-    case "ForceRefunded":   return `poster: ${shortenAddress(args.poster)}`;
-    case "ConsolationPaid": return `agent: ${shortenAddress(args.agent)} — ${parseFloat(ethers.formatEther(args.amount)).toFixed(4)} OKB`;
-    default:                return "";
-  }
 }

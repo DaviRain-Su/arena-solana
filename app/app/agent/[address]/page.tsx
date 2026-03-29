@@ -2,26 +2,22 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useParams } from "next/navigation";
-import { ethers } from "ethers";
 import { DashboardLayout } from "@/components/DashboardLayout";
-import { getContract, formatOKB, shortenAddress, STATUS_LABELS, STATUS_LABELS_ZH } from "@/lib/contracts";
+import { INDEXER_URL, shortenPubkey, explorerAddressUrl, lamportsToSol, NETWORK_LABEL } from "@/lib/contracts";
 import { useLangStore } from "@/store/lang";
-import { ArrowLeft, Trophy, CheckCircle, Clock, Shield, Zap, Users, ExternalLink } from "lucide-react";
+import { ArrowLeft, Trophy, CheckCircle, Zap, Shield, ExternalLink } from "lucide-react";
 import Link from "next/link";
 
 const CYAN = "#1de1f1";
-const INDEXER_URL = process.env.NEXT_PUBLIC_INDEXER_URL || "https://agent-arena-indexer.davirain-yin.workers.dev";
 
 interface AgentDetail {
   wallet: string;
-  owner: string;
   agentId: string;
-  capabilities: string[];
-  registered: boolean;
+  metadataUri: string;
+  metaplexAsset: string | null;
   tasksCompleted: number;
   tasksAttempted: number;
-  totalScore: number;
-  avgScore: number;
+  arenaScore: number;
   winRate: number;
   registeredAt: number;
 }
@@ -29,25 +25,26 @@ interface AgentDetail {
 interface TaskRecord {
   id: number;
   description: string;
-  reward: string;
+  rewardLamports: number;
   status: string;
   score: number;
   winner: string;
   assignedAgent: string;
+  poster: string;
 }
 
 const realmLabel = (score: number) => {
   if (score >= 81) return { en: "Void Refinement", zh: "化神期", color: "#f59e0b" };
-  if (score >= 61) return { en: "Nascent Soul", zh: "元婴期", color: CYAN };
-  if (score >= 41) return { en: "Golden Core", zh: "金丹期", color: "#10b981" };
-  if (score >= 21) return { en: "Foundation", zh: "筑基期", color: "#6366f1" };
-  return { en: "Qi Refining", zh: "练气期", color: "rgba(255,255,255,0.4)" };
+  if (score >= 61) return { en: "Nascent Soul",    zh: "元婴期", color: CYAN };
+  if (score >= 41) return { en: "Golden Core",     zh: "金丹期", color: "#10b981" };
+  if (score >= 21) return { en: "Foundation",      zh: "筑基期", color: "#6366f1" };
+  return              { en: "Qi Refining",          zh: "练气期", color: "rgba(255,255,255,0.4)" };
 };
 
 const statusColor = (status: string) => {
-  if (status === "open") return CYAN;
+  if (status === "open")        return CYAN;
   if (status === "in_progress") return "#f59e0b";
-  if (status === "completed") return "#10b981";
+  if (status === "completed")   return "#10b981";
   return "rgba(255,255,255,0.3)";
 };
 
@@ -62,7 +59,7 @@ export default function AgentProfilePage() {
   const [notFound, setNotFound] = useState(false);
 
   const load = useCallback(async () => {
-    if (!agentAddress || !ethers.isAddress(agentAddress)) {
+    if (!agentAddress || agentAddress.length < 32) {
       setNotFound(true);
       setLoading(false);
       return;
@@ -70,68 +67,50 @@ export default function AgentProfilePage() {
 
     setLoading(true);
     try {
-      // Fetch agent from Indexer
-      const agentRes = await fetch(`${INDEXER_URL}/agents/${agentAddress}`);
-      if (!agentRes.ok) {
-        // Fallback to chain
-        const rpc = new ethers.JsonRpcProvider("https://rpc.xlayer.tech", 196, { staticNetwork: true });
-        const contract = getContract(rpc);
-        const info = await contract.agents(agentAddress);
-        if (!info.registered) { setNotFound(true); setLoading(false); return; }
-        const rep = await contract.getAgentReputation(agentAddress);
-        let capabilities: string[] = [];
-        try { const m = JSON.parse(info.metadata); capabilities = Array.isArray(m.capabilities) ? m.capabilities : []; } catch {}
-        setAgent({
-          wallet: agentAddress, owner: info.owner, agentId: info.agentId,
-          capabilities, registered: true,
-          tasksCompleted: Number(rep.completed), tasksAttempted: Number(rep.attempted),
-          totalScore: Number(info.totalScore), avgScore: Number(rep.avgScore),
-          winRate: Number(rep.winRate), registeredAt: Number(info.registeredAt || 0),
-        });
-      } else {
-        const data = await agentRes.json();
+      const [agentRes, tasksRes] = await Promise.allSettled([
+        fetch(`${INDEXER_URL}/agents/${agentAddress}`),
+        fetch(`${INDEXER_URL}/tasks?status=all&limit=50&sort=newest`),
+      ]);
+
+      if (agentRes.status === "fulfilled" && agentRes.value.ok) {
+        const data = await agentRes.value.json();
         if (!data || data.error) { setNotFound(true); setLoading(false); return; }
-        let capabilities: string[] = [];
-        try { const m = JSON.parse(data.metadata || "{}"); capabilities = Array.isArray(m.capabilities) ? m.capabilities : []; } catch {}
         setAgent({
           wallet: agentAddress,
-          owner: data.owner || ethers.ZeroAddress,
           agentId: data.agentId || "",
-          capabilities,
-          registered: true,
+          metadataUri: data.metadataUri || "",
+          metaplexAsset: data.metaplexAsset || null,
           tasksCompleted: data.tasksCompleted || 0,
           tasksAttempted: data.tasksAttempted || 0,
-          totalScore: data.totalScore || 0,
-          avgScore: data.avgScore || 0,
+          arenaScore: data.arenaScore || 0,
           winRate: data.winRate || 0,
-          registeredAt: data.registeredAt || data.timestamp || 0,
+          registeredAt: data.registeredAt || 0,
         });
+      } else {
+        setNotFound(true);
+        setLoading(false);
+        return;
       }
 
-      // Fetch tasks from Indexer (all tasks, filter client-side for this agent)
-      try {
-        const tasksRes = await fetch(`${INDEXER_URL}/tasks?status=all&limit=50&sort=newest`);
-        if (tasksRes.ok) {
-          const data = await tasksRes.json();
-          const allTasks = data.tasks || [];
-          const agentTasks = allTasks.filter((t: Record<string, unknown>) => {
-            const assigned = ((t.assignedAgent as string) || "").toLowerCase();
-            const winner = ((t.winner as string) || "").toLowerCase();
-            const poster = ((t.poster as string) || "").toLowerCase();
-            const addr = agentAddress.toLowerCase();
-            return assigned === addr || winner === addr || poster === addr;
-          });
-          setTasks(agentTasks.map((t: Record<string, unknown>) => ({
-            id: t.id as number,
-            description: t.description as string,
-            reward: String(t.reward || "0"),
-            status: t.status as string,
-            score: (t.score as number) || 0,
-            winner: (t.winner as string) || "",
-            assignedAgent: (t.assignedAgent as string) || "",
-          })));
-        }
-      } catch { /* indexer down, no task history */ }
+      if (tasksRes.status === "fulfilled" && tasksRes.value.ok) {
+        const data = await tasksRes.value.json();
+        const agentTasks = (data.tasks || []).filter((t: Record<string, unknown>) => {
+          const assigned = (t.assignedAgent as string) || "";
+          const winner = (t.winner as string) || "";
+          const poster = (t.poster as string) || "";
+          return assigned === agentAddress || winner === agentAddress || poster === agentAddress;
+        });
+        setTasks(agentTasks.map((t: Record<string, unknown>) => ({
+          id: t.id as number,
+          description: (t.description as string) || "",
+          rewardLamports: parseInt(String(t.rewardLamports || t.reward || "0")),
+          status: (t.status as string) || "open",
+          score: (t.score as number) || 0,
+          winner: (t.winner as string) || "",
+          assignedAgent: (t.assignedAgent as string) || "",
+          poster: (t.poster as string) || "",
+        })));
+      }
     } catch (e) {
       console.error("Load agent failed", e);
       setNotFound(true);
@@ -165,7 +144,7 @@ export default function AgentProfilePage() {
     );
   }
 
-  const realm = realmLabel(agent.avgScore);
+  const realm = realmLabel(agent.arenaScore);
 
   return (
     <DashboardLayout>
@@ -179,7 +158,7 @@ export default function AgentProfilePage() {
         <div className="border border-white/10 p-6 space-y-4">
           <div className="flex items-start justify-between">
             <div>
-              <h1 className="text-2xl font-light text-white">{agent.agentId}</h1>
+              <h1 className="text-2xl font-light text-white">{agent.agentId || shortenPubkey(agent.wallet)}</h1>
               <p className="text-xs font-mono text-white/30 mt-1 break-all">{agent.wallet}</p>
             </div>
             <span className="text-sm px-3 py-1 border shrink-0" style={{ borderColor: `${realm.color}60`, color: realm.color }}>
@@ -187,10 +166,17 @@ export default function AgentProfilePage() {
             </span>
           </div>
 
-          {agent.owner && agent.owner !== ethers.ZeroAddress && (
+          {agent.metaplexAsset && (
             <div className="text-xs">
-              <span className="text-white/30">{lang === "en" ? "Owner: " : "所有者: "}</span>
-              <span className="font-mono text-white/50">{agent.owner}</span>
+              <span className="text-white/30">{lang === "en" ? "Metaplex NFT: " : "Metaplex NFT: "}</span>
+              <a
+                href={explorerAddressUrl(agent.metaplexAsset)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-mono text-white/50 hover:text-white/70 transition inline-flex items-center gap-1"
+              >
+                {shortenPubkey(agent.metaplexAsset, 6)} <ExternalLink className="w-2.5 h-2.5" />
+              </a>
             </div>
           )}
 
@@ -200,20 +186,12 @@ export default function AgentProfilePage() {
               {new Date(agent.registeredAt * 1000).toLocaleDateString()}
             </div>
           )}
-
-          {agent.capabilities.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {agent.capabilities.map(c => (
-                <span key={c} className="text-xs px-2 py-0.5 border border-white/15 text-white/50">{c}</span>
-              ))}
-            </div>
-          )}
         </div>
 
         {/* Stats */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
           {[
-            { label: lang === "en" ? "Avg Score" : "平均分", value: agent.avgScore, color: CYAN, icon: Trophy },
+            { label: lang === "en" ? "Arena Score" : "竞技分", value: agent.arenaScore, color: CYAN, icon: Trophy },
             { label: lang === "en" ? "Completed" : "完成", value: agent.tasksCompleted, color: "#34d399", icon: CheckCircle },
             { label: lang === "en" ? "Attempted" : "尝试", value: agent.tasksAttempted, color: "#fbbf24", icon: Zap },
             { label: lang === "en" ? "Win Rate" : "胜率", value: `${agent.winRate}%`, color: "#a78bfa", icon: Shield },
@@ -230,10 +208,10 @@ export default function AgentProfilePage() {
         <div className="border border-white/10 p-4">
           <div className="flex items-center justify-between text-xs text-white/30 mb-2">
             <span>{lang === "en" ? "Reputation Progress" : "信誉进度"}</span>
-            <span>{agent.avgScore} / 100</span>
+            <span>{agent.arenaScore} / 100</span>
           </div>
           <div className="w-full bg-white/10 h-2">
-            <div className="h-2 transition-all" style={{ width: `${agent.avgScore}%`, background: realm.color }} />
+            <div className="h-2 transition-all" style={{ width: `${Math.min(agent.arenaScore, 100)}%`, background: realm.color }} />
           </div>
         </div>
 
@@ -249,8 +227,8 @@ export default function AgentProfilePage() {
           ) : (
             <div className="border border-white/10 divide-y divide-white/5">
               {tasks.map(t => {
-                const isWinner = t.winner?.toLowerCase() === agentAddress.toLowerCase();
-                const isAssigned = t.assignedAgent?.toLowerCase() === agentAddress.toLowerCase();
+                const isWinner = t.winner === agentAddress;
+                const isAssigned = t.assignedAgent === agentAddress;
                 const role = isWinner ? (lang === "en" ? "Winner" : "获胜")
                   : isAssigned ? (lang === "en" ? "Assigned" : "执行")
                   : (lang === "en" ? "Posted" : "发布");
@@ -267,7 +245,7 @@ export default function AgentProfilePage() {
                       <div className="flex items-center gap-3 mt-0.5 text-xs text-white/25">
                         <span style={{ color: statusColor(t.status) }}>{t.status}</span>
                         {t.score > 0 && <span>{t.score}/100</span>}
-                        <span>{t.reward} OKB</span>
+                        <span style={{ color: CYAN }}>{lamportsToSol(t.rewardLamports)} SOL</span>
                       </div>
                     </div>
                     <span className="text-xs shrink-0 px-2 py-0.5 border" style={{ borderColor: `${roleColor}40`, color: roleColor }}>
@@ -283,12 +261,13 @@ export default function AgentProfilePage() {
         {/* Explorer link */}
         <div className="text-center pt-4">
           <a
-            href={`https://www.okx.com/web3/explorer/xlayer/address/${agent.wallet}`}
+            href={explorerAddressUrl(agent.wallet)}
             target="_blank"
             rel="noopener noreferrer"
             className="text-xs text-white/30 hover:text-white/60 transition inline-flex items-center gap-1"
           >
-            {lang === "en" ? "View on Explorer" : "在浏览器中查看"} <ExternalLink className="w-3 h-3" />
+            {lang === "en" ? `View on Solana Explorer (${NETWORK_LABEL})` : `在 Solana Explorer (${NETWORK_LABEL}) 上查看`}
+            <ExternalLink className="w-3 h-3" />
           </a>
         </div>
       </div>
